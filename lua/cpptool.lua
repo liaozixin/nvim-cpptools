@@ -1,5 +1,47 @@
-local parsers = require('nvim-treesitter.parsers')
+local ok_parsers, parsers = pcall(require, 'nvim-treesitter.parsers')
 local utils = require('utils')
+
+local function ts_get_node_text(node, bufnr)
+    if not node then
+        return nil
+    end
+
+    if vim.treesitter and vim.treesitter.get_node_text then
+        local ok, text = pcall(vim.treesitter.get_node_text, node, bufnr)
+        if ok then
+            return text
+        end
+    end
+
+    if vim.treesitter and vim.treesitter.query and vim.treesitter.query.get_node_text then
+        local ok, text = pcall(vim.treesitter.query.get_node_text, node, bufnr)
+        if ok then
+            return text
+        end
+    end
+
+    return nil
+end
+
+
+local function get_ts_parser(bufnr, lang)
+    -- Prefer the core Neovim helper when available (Neovim >= 0.10)
+    if vim.treesitter and vim.treesitter.get_parser then
+        local ok, parser = pcall(vim.treesitter.get_parser, bufnr, lang)
+        if ok then
+            return parser
+        end
+    end
+
+    if ok_parsers and type(parsers) == "table" and type(parsers.get_parser) == "function" then
+        local ok, parser = pcall(parsers.get_parser, bufnr, lang)
+        if ok then
+            return parser
+        end
+    end
+
+    return nil
+end
 
 
 -- ===========================create file=====================================================
@@ -51,45 +93,120 @@ local function create_file()
     local current_dir = vim.fn.expand('%:p:h')
     current_dir = string.gsub(current_dir, [[\]], "/")
     current_dir = current_dir .. "/"
-    local input
-    -- local input = vim.fn.input("Create file ", current_dir)
-    vim.ui.input({prompt = "Create file ", 
+    
+    -- Move all the logic into the callback function
+    vim.ui.input({
+        prompt = "Create file ", 
         default = current_dir, 
         completion = "dir",
-        },function (str)
-            if str then
-                input = str:gsub("\\", "/")
+    }, function (str)
+        -- All the processing logic should be inside this callback
+        local input
+        if str then
+            input = str:gsub("\\", "/")
+        end
+        
+        utils.clear_cmd()
+        
+        -- Check if user cancelled the operation
+        if not input then
+            vim.notify("File creation cancelled", "warn", {
+                title = "Cancelled"
+            })
+            return
+        end
+        
+        -- Validate input path
+        if input == "" then
+            vim.notify("Empty path provided", "error", {
+                title = "Invalid Input"
+            })
+            return
+        end
+        
+        local file_name = string.match(input, ".+/([^/]+)$")
+        if input == current_dir then
+            vim.notify("No file name specified", "warn", {
+                title = "Invalid Path"
+            })
+            return
+        end
+
+        -- Handle directory creation case
+        if not file_name and not utils.isdir(input) then
+            local success, err = pcall(function()
+                utils.makedirs(input)
+            end)
+            if success then
+                vim.notify("Created directory: " .. input, "info", {
+                    title = "Directory Created"
+                })
+            else
+                vim.notify("Failed to create directory: " .. tostring(err), "error", {
+                    title = "Directory Error"
+                })
             end
-        end)
-    utils.clear_cmd()
-    if not input then
-        return
-    end
-    local file_name = string.match(input, ".+/([^/]+)$")
-    if input == current_dir then
-        return
-    end
+            return
+        end
 
-    if not file_name and not utils.isdir(input) then
-        utils.makedirs(input)
-        vim.notify(input, "info",{
-            title = "create dir!"
-        })
-        return
-    end
+        -- Extract file extension and name
+        local file_type = file_name:match("%.([^%.]+)$")
+        if not file_type then
+            vim.notify("File extension required", "error", {
+                title = "Invalid File Name"
+            })
+            return
+        end
+        
+        file_name = file_name:match("(.+)%..+") or file_name
+        local path = input:match("(.*/)")
+        
+        if not path then
+            vim.notify("Invalid path format", "error", {
+                title = "Path Error"
+            })
+            return
+        end
 
-    local file_type = assert(file_name:match("%.([^%.]+)$"))
-    file_name = assert(file_name:match("(.+)%..+") or file_name)
-    local path = assert(input:match("(.*/)"))
+        -- Ensure path ends with slash
+        if path:sub(-1) ~= "/" then
+            path = path .. "/"
+        end
 
-    if file_name then
-        if utils.isdir(path) then
+        -- Create directories if needed
+        if not utils.isdir(path) then
+            local success, err = pcall(function()
+                utils.makedirs(path)
+            end)
+            if not success then
+                vim.notify("Failed to create directory structure: " .. tostring(err), "error", {
+                    title = "Directory Error"
+                })
+                return
+            end
+        end
+        
+        -- Validate that we can write to this location
+        local test_file_path = path .. ".nvim_cpptools_test"
+        local test_file = io.open(test_file_path, "w")
+        if not test_file then
+            vim.notify("No write permission in directory: " .. path, "error", {
+                title = "Permission Error"
+            })
+            return
+        else
+            test_file:close()
+            os.remove(test_file_path)  -- Clean up test file
+        end
+
+        if file_name then
             _cf(file_name, file_type, path)
         else
-            utils.makedirs(path) 
-            _cf(file_name, file_type, path)
+            vim.notify("Could not extract file name from path", "error", {
+                title = "Parse Error"
+            })
         end
-    end
+    end)
 end
 
 -- ==========================================================================================
@@ -97,39 +214,77 @@ end
 
 -- ====================================create func def======================================= 
 
-local function traverse_node(node, parent_node, n_info, c_info)
-    if node:type() == "identifier" and node:parent():type() == "namespace_definition" then
-        local namespace = {}
-        local b_r, b_c, e_r, e_c = node:range()
-        local namespace_name = vim.api.nvim_buf_get_lines(0, b_r, e_r + 1, null)[1]:sub(b_c, e_c)
-        b_r, b_c, e_r, e_c = node:parent():range()
-        local range = {b_r + 1, e_r + 1}
-        namespace[1] = namespace_name
-        namespace[2] = range[1]
-        namespace[3] = range[2]
-        table.insert(n_info, namespace)
-    elseif node:type() == "type_identifier" and node:parent():type() == "class_specifier" then
-        local class = {}
-        local b_r, b_c, e_r, e_c = node:range()
-        local class_name = vim.api.nvim_buf_get_lines(0, b_r, e_r + 1, null)[1]:sub(b_c, e_c)
-        b_r, b_c, e_r, e_c = node:parent():range()
-        local range = {b_r + 1, e_r + 1}
-        class[1] = class_name
-        class[2] = range[1]
-        class[3] = range[2]
-        table.insert(c_info, class)
+local function traverse_node(node, bufnr, n_info, c_info)
+    local node_type = node:type()
+
+    if node_type == "namespace_definition" then
+        local name_node
+        local name_field = node:field("name")
+        if name_field and name_field[1] then
+            name_node = name_field[1]
+        else
+            for child in node:iter_children() do
+                local child_type = child:type()
+                if child_type == "identifier" or child_type == "namespace_identifier" or child_type == "qualified_identifier" then
+                    name_node = child
+                    break
+                end
+            end
+        end
+
+        local namespace_name = name_node and ts_get_node_text(name_node, bufnr)
+        if namespace_name and namespace_name ~= "" then
+            namespace_name = namespace_name:gsub("^%s+", ""):gsub("%s+$", "")
+            local b_r, _, e_r, _ = node:range()
+            table.insert(n_info, {namespace_name, b_r + 1, e_r + 1})
+        end
+    elseif node_type == "class_specifier" or node_type == "struct_specifier" then
+        local name_node
+        local name_field = node:field("name")
+        if name_field and name_field[1] then
+            name_node = name_field[1]
+        else
+            for child in node:iter_children() do
+                local child_type = child:type()
+                if child_type == "type_identifier" or child_type == "identifier" then
+                    name_node = child
+                    break
+                end
+            end
+        end
+
+        local class_name = name_node and ts_get_node_text(name_node, bufnr)
+        if class_name and class_name ~= "" then
+            class_name = class_name:gsub("^%s+", ""):gsub("%s+$", "")
+            local b_r, _, e_r, _ = node:range()
+            table.insert(c_info, {class_name, b_r + 1, e_r + 1})
+        end
     end
+
     for child_node in node:iter_children() do
-        traverse_node(child_node, node:parent(), n_info, c_info)
+        traverse_node(child_node, bufnr, n_info, c_info)
     end
 end
 
 local function get_cpp_header_info(bufnr, lang)
-    local parser = parsers.get_parser(bufnr, lang)
-    local root = parser:parse()[1]:root()
+    local parser = get_ts_parser(bufnr, lang)
+    if not parser then
+        vim.notify("Treesitter parser for "..tostring(lang).." is not available", "error", {
+            title = "nvim-cpptools",
+        })
+        return {}, {}
+    end
+    local tree = parser:parse()[1]
+    if not tree then
+        vim.notify("Treesitter parser returned no syntax tree", "warn", {
+            title = "nvim-cpptools",
+        })
+        return {}, {}
+    end
+    local root = tree:root()
     local namespace_info = {}
     local class_info = {}
-    traverse_node(root, root, namespace_info, class_info)
+    traverse_node(root, bufnr, namespace_info, class_info)
     
     return namespace_info, class_info
 end
