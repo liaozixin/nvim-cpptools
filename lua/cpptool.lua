@@ -1,9 +1,31 @@
 local ok_parsers, parsers = pcall(require, 'nvim-treesitter.parsers')
 local utils = require('utils')
 
+local function ts_get_node_text(node, bufnr)
+    if not node then
+        return nil
+    end
+
+    if vim.treesitter and vim.treesitter.get_node_text then
+        local ok, text = pcall(vim.treesitter.get_node_text, node, bufnr)
+        if ok then
+            return text
+        end
+    end
+
+    if vim.treesitter and vim.treesitter.query and vim.treesitter.query.get_node_text then
+        local ok, text = pcall(vim.treesitter.query.get_node_text, node, bufnr)
+        if ok then
+            return text
+        end
+    end
+
+    return nil
+end
+
 
 local function get_ts_parser(bufnr, lang)
-    -- Prefer the core Neovim helper when available (Neovim ¡Ý 0.10)
+    -- Prefer the core Neovim helper when available (Neovim >= 0.10)
     if vim.treesitter and vim.treesitter.get_parser then
         local ok, parser = pcall(vim.treesitter.get_parser, bufnr, lang)
         if ok then
@@ -192,30 +214,55 @@ end
 
 -- ====================================create func def======================================= 
 
-local function traverse_node(node, parent_node, n_info, c_info)
-    if node:type() == "identifier" and node:parent():type() == "namespace_definition" then
-        local namespace = {}
-        local b_r, b_c, e_r, e_c = node:range()
-        local namespace_name = vim.api.nvim_buf_get_lines(0, b_r, e_r + 1, null)[1]:sub(b_c, e_c)
-        b_r, b_c, e_r, e_c = node:parent():range()
-        local range = {b_r + 1, e_r + 1}
-        namespace[1] = namespace_name
-        namespace[2] = range[1]
-        namespace[3] = range[2]
-        table.insert(n_info, namespace)
-    elseif node:type() == "type_identifier" and node:parent():type() == "class_specifier" then
-        local class = {}
-        local b_r, b_c, e_r, e_c = node:range()
-        local class_name = vim.api.nvim_buf_get_lines(0, b_r, e_r + 1, null)[1]:sub(b_c, e_c)
-        b_r, b_c, e_r, e_c = node:parent():range()
-        local range = {b_r + 1, e_r + 1}
-        class[1] = class_name
-        class[2] = range[1]
-        class[3] = range[2]
-        table.insert(c_info, class)
+local function traverse_node(node, bufnr, n_info, c_info)
+    local node_type = node:type()
+
+    if node_type == "namespace_definition" then
+        local name_node
+        local name_field = node:field("name")
+        if name_field and name_field[1] then
+            name_node = name_field[1]
+        else
+            for child in node:iter_children() do
+                local child_type = child:type()
+                if child_type == "identifier" or child_type == "namespace_identifier" or child_type == "qualified_identifier" then
+                    name_node = child
+                    break
+                end
+            end
+        end
+
+        local namespace_name = name_node and ts_get_node_text(name_node, bufnr)
+        if namespace_name and namespace_name ~= "" then
+            namespace_name = namespace_name:gsub("^%s+", ""):gsub("%s+$", "")
+            local b_r, _, e_r, _ = node:range()
+            table.insert(n_info, {namespace_name, b_r + 1, e_r + 1})
+        end
+    elseif node_type == "class_specifier" or node_type == "struct_specifier" then
+        local name_node
+        local name_field = node:field("name")
+        if name_field and name_field[1] then
+            name_node = name_field[1]
+        else
+            for child in node:iter_children() do
+                local child_type = child:type()
+                if child_type == "type_identifier" or child_type == "identifier" then
+                    name_node = child
+                    break
+                end
+            end
+        end
+
+        local class_name = name_node and ts_get_node_text(name_node, bufnr)
+        if class_name and class_name ~= "" then
+            class_name = class_name:gsub("^%s+", ""):gsub("%s+$", "")
+            local b_r, _, e_r, _ = node:range()
+            table.insert(c_info, {class_name, b_r + 1, e_r + 1})
+        end
     end
+
     for child_node in node:iter_children() do
-        traverse_node(child_node, node:parent(), n_info, c_info)
+        traverse_node(child_node, bufnr, n_info, c_info)
     end
 end
 
@@ -237,7 +284,7 @@ local function get_cpp_header_info(bufnr, lang)
     local root = tree:root()
     local namespace_info = {}
     local class_info = {}
-    traverse_node(root, root, namespace_info, class_info)
+    traverse_node(root, bufnr, namespace_info, class_info)
     
     return namespace_info, class_info
 end
